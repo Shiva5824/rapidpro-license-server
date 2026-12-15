@@ -189,7 +189,7 @@ def setup_webhook_route():
     base_url = get_public_base_url() or request.url_root.rstrip("/")
     if base_url.startswith("http://") and "localhost" not in base_url and "127.0.0.1" not in base_url:
         base_url = "https://" + base_url[len("http://"):]
-    result = ensure_webhook_registered(base_url)
+    result = ensure_webhook_registered(base_url, force_notify=True)
     return jsonify(result), (200 if result.get("ok") else 400)
 
 

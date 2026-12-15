@@ -141,7 +141,7 @@ def handle_telegram_update(update: dict) -> None:
     handle_command(chat_id, cmd, args)
 
 
-def ensure_webhook_registered(public_base_url: str) -> dict:
+def ensure_webhook_registered(public_base_url: str, force_notify: bool = False) -> dict:
     token = get_bot_token()
     if not token:
         return {"ok": False, "reason": "TELEGRAM_BOT_TOKEN is not set"}
@@ -154,9 +154,9 @@ def ensure_webhook_registered(public_base_url: str) -> dict:
     try:
         info_res = requests.get(f"{api_base}/getWebhookInfo", timeout=8).json()
         current_url = (info_res.get("result") or {}).get("url", "")
-        if current_url == target_url:
-            return {"ok": True, "status": "already_registered", "webhook_url": target_url}
 
+        # Always call setWebhook on startup / manual refresh so secret_token stays
+        # in sync even when a token is rotated via @BotFather on the same bot.
         set_res = requests.post(
             f"{api_base}/setWebhook",
             json={
@@ -167,7 +167,7 @@ def ensure_webhook_registered(public_base_url: str) -> dict:
             timeout=8,
         ).json()
 
-        if set_res.get("ok") and get_admin_chat_id():
+        if set_res.get("ok") and get_admin_chat_id() and (current_url != target_url or force_notify):
             send_telegram_msg(
                 "🚀 <b>RapidPro License Bot is Online!</b>\n"
                 "Type <code>/generate</code> to create a 10-digit code."
