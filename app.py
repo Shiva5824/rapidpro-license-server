@@ -1,6 +1,10 @@
 import hmac
 import html
 import os
+import random
+import threading
+import time
+import requests
 from flask import Flask, jsonify, request
 
 try:
@@ -21,6 +25,7 @@ from telegram_bot import (
 
 app = Flask(__name__)
 _bootstrapped = False
+_keepalive_started = False
 
 
 def get_public_base_url() -> str:
@@ -29,6 +34,51 @@ def get_public_base_url() -> str:
         or os.environ.get("RENDER_EXTERNAL_URL")
         or ""
     ).strip()
+
+
+def _keepalive_loop(health_url: str, interval: int) -> None:
+    # Stagger worker threads slightly so pings are evenly spaced
+    time.sleep(random.uniform(3.0, 12.0))
+    headers = {"User-Agent": "RapidPro-KeepAlive/1.0"}
+    while True:
+        try:
+            requests.get(health_url, headers=headers, timeout=10)
+        except Exception as exc:
+            print(f"Keep-alive ping warning: {exc}", flush=True)
+        time.sleep(interval)
+
+
+def start_keepalive_thread() -> None:
+    """
+    Continuously polls the public /health URL so the instance stays active.
+    Defaults to every 30s (well below Render's 15-minute inactivity window
+    while avoiding Cloudflare/Render 1-second rate-limit blocks).
+    Override via KEEPALIVE_INTERVAL_SECONDS env var if needed.
+    """
+    global _keepalive_started
+    if _keepalive_started:
+        return
+    base_url = get_public_base_url()
+    if not base_url:
+        return
+    try:
+        interval = max(5, int(os.environ.get("KEEPALIVE_INTERVAL_SECONDS", "30")))
+    except ValueError:
+        interval = 30
+
+    health_url = f"{base_url.rstrip('/')}/health"
+    _keepalive_started = True
+    t = threading.Thread(
+        target=_keepalive_loop,
+        args=(health_url, interval),
+        daemon=True,
+        name="render-keepalive",
+    )
+    t.start()
+    print(f"Keep-alive self-poller started: GET {health_url} every {interval}s", flush=True)
+
+
+start_keepalive_thread()
 
 
 def check_admin_api_key() -> bool:
