@@ -37,13 +37,13 @@ def get_webhook_secret() -> str:
     ).hexdigest()
 
 
-def send_telegram_msg(message: str, chat_id: str | int | None = None) -> bool:
+def send_telegram_msg_with_detail(message: str, chat_id: str | int | None = None) -> tuple[bool, str]:
     token = get_bot_token()
     target_chat = str(chat_id).strip() if chat_id is not None else get_admin_chat_id()
 
     if not token or not target_chat:
-        print(f"[Telegram Notification (unconfigured)]: {message}")
-        return False
+        print(f"[Telegram Notification (unconfigured)]: {message}", flush=True)
+        return False, "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is empty"
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
@@ -52,11 +52,24 @@ def send_telegram_msg(message: str, chat_id: str | int | None = None) -> bool:
         "parse_mode": "HTML",
     }
     try:
-        res = requests.post(url, json=payload, timeout=8)
-        return res.ok
+        res = requests.post(url, json=payload, timeout=10)
+        if not res.ok:
+            err_desc = ""
+            try:
+                err_desc = res.json().get("description", res.text)
+            except Exception:
+                err_desc = res.text
+            print(f"Telegram sendMessage failed ({res.status_code}): {err_desc}", flush=True)
+            return False, f"HTTP {res.status_code}: {err_desc}"
+        return True, ""
     except Exception as exc:
-        print(f"Telegram notification error: {exc}")
-        return False
+        print(f"Telegram notification error: {exc}", flush=True)
+        return False, str(exc)
+
+
+def send_telegram_msg(message: str, chat_id: str | int | None = None) -> bool:
+    ok, _ = send_telegram_msg_with_detail(message, chat_id=chat_id)
+    return ok
 
 
 def handle_command(chat_id: int | str, command: str, args: list[str]) -> None:
@@ -132,13 +145,16 @@ def handle_telegram_update(update: dict) -> None:
     msg = update.get("message") or update.get("edited_message") or {}
     text = (msg.get("text") or "").strip()
     chat_id = msg.get("chat", {}).get("id")
-    if chat_id is None or not text.startswith("/"):
+    if chat_id is None or not text:
         return
 
     parts = text.split()
-    cmd = parts[0].lower().split("@")[0]
+    raw_cmd = parts[0].lower().split("@")[0]
+    if not raw_cmd.startswith("/"):
+        known = {"start", "help", "generate", "revoke", "reset", "list"}
+        raw_cmd = f"/{raw_cmd}" if raw_cmd in known else "/help"
     args = parts[1:]
-    handle_command(chat_id, cmd, args)
+    handle_command(chat_id, raw_cmd, args)
 
 
 def ensure_webhook_registered(public_base_url: str, force_notify: bool = False) -> dict:
@@ -152,8 +168,17 @@ def ensure_webhook_registered(public_base_url: str, force_notify: bool = False) 
     api_base = f"https://api.telegram.org/bot{token}"
 
     try:
+        me_res = requests.get(f"{api_base}/getMe", timeout=8).json()
+        if not me_res.get("ok"):
+            return {
+                "ok": False,
+                "reason": f"Invalid TELEGRAM_BOT_TOKEN: {me_res.get('description', 'getMe failed')}",
+            }
+        bot_username = "@" + (me_res.get("result") or {}).get("username", "")
+
         info_res = requests.get(f"{api_base}/getWebhookInfo", timeout=8).json()
-        current_url = (info_res.get("result") or {}).get("url", "")
+        info = info_res.get("result") or {}
+        current_url = info.get("url", "")
 
         # Always call setWebhook on startup / manual refresh so secret_token stays
         # in sync even when a token is rotated via @BotFather on the same bot.
@@ -167,11 +192,22 @@ def ensure_webhook_registered(public_base_url: str, force_notify: bool = False) 
             timeout=8,
         ).json()
 
+        notify_ok = None
+        notify_err = ""
         if set_res.get("ok") and get_admin_chat_id() and (current_url != target_url or force_notify):
-            send_telegram_msg(
+            notify_ok, notify_err = send_telegram_msg_with_detail(
                 "🚀 <b>RapidPro License Bot is Online!</b>\n"
                 "Type <code>/generate</code> to create a 10-digit code."
             )
-        return {"ok": bool(set_res.get("ok")), "status": "registered", "webhook_url": target_url}
+        return {
+            "ok": bool(set_res.get("ok")),
+            "status": "registered",
+            "bot_username": bot_username,
+            "webhook_url": target_url,
+            "pending_updates": info.get("pending_update_count", 0),
+            "last_webhook_error": info.get("last_error_message", ""),
+            "admin_notify_ok": notify_ok,
+            "admin_notify_error": notify_err,
+        }
     except Exception as exc:
         return {"ok": False, "reason": str(exc)}
