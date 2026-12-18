@@ -4,6 +4,7 @@ import os
 import random
 import threading
 import time
+from urllib.parse import quote
 import requests
 from flask import Flask, jsonify, request
 
@@ -13,13 +14,31 @@ try:
 except ImportError:
     pass
 
-from db import create_code, get_db_backend, init_db, revoke_code_db, verify_and_bind_code
+from bharatpe import is_bharatpe_configured, verify_bharatpe_utr
+from db import (
+    attach_utr_to_order,
+    create_code,
+    create_order,
+    fulfill_order,
+    get_db_backend,
+    get_order,
+    get_price_inr,
+    get_setting,
+    init_db,
+    mark_order_notified_pending,
+    revoke_code_db,
+    touch_order_checked,
+    verify_and_bind_code,
+)
 from telegram_bot import (
     ensure_webhook_registered,
     get_admin_chat_id,
     get_bot_token,
     get_webhook_secret,
     handle_telegram_update,
+    notify_new_order_created,
+    notify_order_paid,
+    notify_order_pending_verification,
     send_telegram_msg,
 )
 
@@ -37,7 +56,6 @@ def get_public_base_url() -> str:
 
 
 def _keepalive_loop(health_url: str, interval: int) -> None:
-    # Stagger worker threads slightly so pings are evenly spaced
     time.sleep(random.uniform(3.0, 12.0))
     headers = {"User-Agent": "RapidPro-KeepAlive/1.0"}
     while True:
@@ -49,12 +67,6 @@ def _keepalive_loop(health_url: str, interval: int) -> None:
 
 
 def start_keepalive_thread() -> None:
-    """
-    Continuously polls the public /health URL so the instance stays active.
-    Defaults to every 30s (well below Render's 15-minute inactivity window
-    while avoiding Cloudflare/Render 1-second rate-limit blocks).
-    Override via KEEPALIVE_INTERVAL_SECONDS env var if needed.
-    """
     global _keepalive_started
     if _keepalive_started:
         return
@@ -82,11 +94,6 @@ start_keepalive_thread()
 
 
 def check_admin_api_key() -> bool:
-    """
-    If ADMIN_API_KEY is set in environment variables, require it via X-API-Key header
-    or api_key parameter on admin HTTP endpoints (/generate_code and /revoke).
-    If ADMIN_API_KEY is left empty, keep endpoints open for backwards compatibility.
-    """
     expected = os.environ.get("ADMIN_API_KEY", "").strip()
     if not expected:
         return True
@@ -100,6 +107,15 @@ def check_admin_api_key() -> bool:
     return hmac.compare_digest(provided, expected)
 
 
+def build_upi_uri(upi_id: str, upi_name: str, amount: int, order_id: str) -> str:
+    if not upi_id:
+        return ""
+    safe_pa = quote(upi_id, safe="@._-")
+    safe_pn = quote(upi_name or "RapidPro", safe="")
+    safe_tn = quote(f"RapidPro {order_id}", safe="")
+    return f"upi://pay?pa={safe_pa}&pn={safe_pn}&am={amount:.2f}&cu=INR&tn={safe_tn}"
+
+
 @app.before_request
 def bootstrap_once():
     global _bootstrapped
@@ -111,7 +127,7 @@ def bootstrap_once():
                 ensure_webhook_registered(base_url)
             _bootstrapped = True
         except Exception as exc:
-            print(f"Bootstrap warning: {exc}")
+            print(f"Bootstrap warning: {exc}", flush=True)
 
 
 @app.after_request
@@ -131,13 +147,215 @@ def health_check():
             "service": "RapidPro License Verification Server",
             "database": get_db_backend(),
             "telegram_configured": bool(get_bot_token() and get_admin_chat_id()),
+            "bharatpe_configured": is_bharatpe_configured(),
+            "price_inr": get_price_inr(),
         }
     )
 
 
+# =========================================================
+# Storefront & UPI Payment Gateway Endpoints
+# =========================================================
+
+
+@app.route("/api/store_config", methods=["GET", "OPTIONS"])
+def store_config():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    upi_id = get_setting("upi_id")
+    upi_name = get_setting("upi_name") or "RapidPro"
+    return jsonify(
+        {
+            "ok": True,
+            "price_inr": get_price_inr(),
+            "upi_configured": bool(upi_id),
+            "upi_id": upi_id,
+            "upi_name": upi_name,
+            "auto_verify_enabled": is_bharatpe_configured(),
+        }
+    )
+
+
+@app.route("/api/orders/create", methods=["POST", "OPTIONS"])
+def api_create_order():
+    if request.method == "OPTIONS":
+        return ("", 204)
+
+    upi_id = get_setting("upi_id")
+    upi_name = get_setting("upi_name") or "RapidPro"
+    price = get_price_inr()
+
+    order = create_order(price)
+    upi_uri = build_upi_uri(upi_id, upi_name, price, order["order_id"])
+    notify_new_order_created(order["order_id"], price)
+
+    return jsonify(
+        {
+            "ok": True,
+            "order_id": order["order_id"],
+            "amount": price,
+            "upi_configured": bool(upi_id),
+            "upi_id": upi_id,
+            "upi_name": upi_name,
+            "upi_uri": upi_uri,
+        }
+    )
+
+
+@app.route("/api/orders/verify_utr", methods=["POST", "OPTIONS"])
+def api_verify_utr():
+    if request.method == "OPTIONS":
+        return ("", 204)
+
+    data = request.get_json(silent=True) or {}
+    order_id = str(data.get("order_id") or "").strip()
+    utr = "".join(ch for ch in str(data.get("utr") or "") if ch.isdigit())
+
+    if not order_id:
+        return jsonify({"ok": False, "message": "Missing order ID."}), 400
+    if len(utr) != 12:
+        return jsonify({"ok": False, "message": "Please enter a valid 12-digit UTR / UPI Reference Number."}), 400
+
+    attach_status, order = attach_utr_to_order(order_id, utr)
+    if attach_status == "not_found":
+        return jsonify({"ok": False, "message": "Order not found. Please start a new order."}), 404
+    if attach_status == "already_paid" and order:
+        return jsonify(
+            {
+                "ok": True,
+                "status": "paid",
+                "order_id": order["order_id"],
+                "amount": order["amount"],
+                "code": order["code"],
+            }
+        )
+    if attach_status == "utr_used_elsewhere":
+        return jsonify(
+            {
+                "ok": False,
+                "message": "This 12-digit UTR has already been used for another activation code.",
+            }
+        ), 409
+
+    # Attempt instant BharatPe Merchant QR verification
+    matched, reason, tx_info = verify_bharatpe_utr(utr, order["amount"])
+    if matched:
+        newly_fulfilled, paid_order = fulfill_order(order_id, verified_via="BharatPe Auto-Verify")
+        if newly_fulfilled and paid_order:
+            notify_order_paid(paid_order, tx_info=tx_info)
+        return jsonify(
+            {
+                "ok": True,
+                "status": "paid",
+                "order_id": paid_order["order_id"],
+                "amount": paid_order["amount"],
+                "code": paid_order["code"],
+            }
+        )
+
+    if reason.startswith("amount_mismatch:"):
+        paid_amt = reason.split(":", 1)[1]
+        return jsonify(
+            {
+                "ok": False,
+                "message": f"Amount paid (₹{paid_amt}) is less than the required ₹{order['amount']}.",
+            }
+        ), 400
+
+    # Still indexing on BharatPe or waiting 1-tap Telegram fallback approval
+    if mark_order_notified_pending(order_id):
+        notify_order_pending_verification(order, reason=reason)
+
+    return jsonify(
+        {
+            "ok": True,
+            "status": "verifying",
+            "order_id": order["order_id"],
+            "amount": order["amount"],
+            "message": "Verifying your payment... Keep this screen open, your code will appear automatically!",
+        }
+    )
+
+
+@app.route("/api/orders/status/<order_id>", methods=["GET", "OPTIONS"])
+def api_order_status(order_id: str):
+    if request.method == "OPTIONS":
+        return ("", 204)
+
+    order = get_order(order_id.strip())
+    if not order:
+        return jsonify({"ok": False, "message": "Order not found."}), 404
+
+    if order["status"] == "paid" and order["code"]:
+        return jsonify(
+            {
+                "ok": True,
+                "status": "paid",
+                "order_id": order["order_id"],
+                "amount": order["amount"],
+                "code": order["code"],
+            }
+        )
+
+    if order["status"] == "rejected":
+        return jsonify(
+            {
+                "ok": True,
+                "status": "rejected",
+                "order_id": order["order_id"],
+                "amount": order["amount"],
+                "message": "Payment could not be verified. Please double-check your 12-digit UTR and submit again.",
+            }
+        )
+
+    # Re-check BharatPe automatically at most once every 8 seconds while 'verifying'
+    if (
+        order["status"] == "verifying"
+        and order.get("utr")
+        and is_bharatpe_configured()
+        and (time.time() - order.get("last_checked_at", 0) >= 8.0)
+    ):
+        touch_order_checked(order["order_id"])
+        matched, _, tx_info = verify_bharatpe_utr(order["utr"], order["amount"])
+        if matched:
+            newly_fulfilled, paid_order = fulfill_order(
+                order["order_id"],
+                verified_via="BharatPe Auto-Verify",
+            )
+            if newly_fulfilled and paid_order:
+                notify_order_paid(paid_order, tx_info=tx_info)
+            return jsonify(
+                {
+                    "ok": True,
+                    "status": "paid",
+                    "order_id": paid_order["order_id"],
+                    "amount": paid_order["amount"],
+                    "code": paid_order["code"],
+                }
+            )
+
+    upi_id = get_setting("upi_id")
+    upi_name = get_setting("upi_name") or "RapidPro"
+    return jsonify(
+        {
+            "ok": True,
+            "status": order["status"],
+            "order_id": order["order_id"],
+            "amount": order["amount"],
+            "utr": order.get("utr") or "",
+            "upi_id": upi_id,
+            "upi_uri": build_upi_uri(upi_id, upi_name, order["amount"], order["order_id"]),
+        }
+    )
+
+
+# =========================================================
+# App License Verification & Admin Endpoints
+# =========================================================
+
+
 @app.route("/generate_code", methods=["GET", "POST"])
 def generate_code_api():
-    """Generates a random 10-digit activation code."""
     if not check_admin_api_key():
         return jsonify({"status": "error", "message": "Unauthorized"}), 401
 
@@ -147,7 +365,6 @@ def generate_code_api():
 
 @app.route("/verify", methods=["GET", "POST", "OPTIONS"])
 def verify_code():
-    """Verifies a 10-digit code and binds it to device_id."""
     if request.method == "OPTIONS":
         return ("", 204)
 
@@ -200,7 +417,6 @@ def verify_code():
 
 @app.route("/revoke", methods=["POST"])
 def revoke_code():
-    """Revokes a 10-digit activation code."""
     if not check_admin_api_key():
         return jsonify({"status": "error", "message": "Unauthorized"}), 401
 
@@ -216,7 +432,6 @@ def revoke_code():
 
 @app.route("/telegram/webhook", methods=["POST"])
 def telegram_webhook():
-    """Receives Telegram bot commands (/generate, /revoke, /reset, /list) via webhook."""
     expected_secret = get_webhook_secret()
     if not expected_secret:
         return jsonify({"ok": False, "error": "Telegram bot token not configured"}), 503
@@ -229,13 +444,12 @@ def telegram_webhook():
     try:
         handle_telegram_update(update)
     except Exception as exc:
-        print(f"Webhook handler error: {exc}")
+        print(f"Webhook handler error: {exc}", flush=True)
     return jsonify({"ok": True})
 
 
 @app.route("/setup_webhook", methods=["GET", "POST"])
 def setup_webhook_route():
-    """Registers or refreshes the Telegram bot webhook with the current public URL."""
     base_url = get_public_base_url() or request.url_root.rstrip("/")
     if base_url.startswith("http://") and "localhost" not in base_url and "127.0.0.1" not in base_url:
         base_url = "https://" + base_url[len("http://"):]

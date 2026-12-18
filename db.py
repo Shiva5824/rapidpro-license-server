@@ -2,12 +2,23 @@ import os
 import secrets
 import sqlite3
 import string
+import time
 from contextlib import contextmanager
 
 try:
     import psycopg2
 except ImportError:
     psycopg2 = None
+
+
+ENV_SETTING_DEFAULTS = {
+    "price_inr": ("DEFAULT_PRICE", "200"),
+    "upi_id": ("UPI_ID", ""),
+    "upi_name": ("UPI_NAME", "RapidPro"),
+    "bharatpe_merchant_id": ("BHARATPE_MERCHANT_ID", ""),
+    "bharatpe_token": ("BHARATPE_TOKEN", ""),
+    "bharatpe_cookie": ("BHARATPE_COOKIE", ""),
+}
 
 
 def get_database_url() -> str:
@@ -70,6 +81,30 @@ def init_db() -> None:
                 )
                 """
             )
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key VARCHAR(64) PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS orders (
+                    order_id VARCHAR(32) PRIMARY KEY,
+                    amount INTEGER NOT NULL,
+                    status VARCHAR(24) NOT NULL DEFAULT 'created',
+                    utr VARCHAR(64) UNIQUE,
+                    code VARCHAR(32),
+                    verified_via VARCHAR(64),
+                    last_checked_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    notified_pending INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
         else:
             c.execute(
                 """
@@ -81,33 +116,339 @@ def init_db() -> None:
                 )
                 """
             )
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS orders (
+                    order_id TEXT PRIMARY KEY,
+                    amount INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'created',
+                    utr TEXT UNIQUE,
+                    code TEXT,
+                    verified_via TEXT,
+                    last_checked_at REAL NOT NULL DEFAULT 0,
+                    notified_pending INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+
+
+def get_setting(key: str) -> str:
+    init_db()
+    with get_conn() as (conn, ph):
+        c = conn.cursor()
+        c.execute(f"SELECT value FROM settings WHERE key = {ph}", (key,))
+        row = c.fetchone()
+        if row and row[0] is not None and str(row[0]).strip() != "":
+            return str(row[0]).strip()
+
+    env_name, fallback = ENV_SETTING_DEFAULTS.get(key, ("", ""))
+    if env_name:
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            return env_val
+    return fallback
+
+
+def set_setting(key: str, value: str) -> None:
+    init_db()
+    val = str(value).strip()
+    with get_conn() as (conn, ph):
+        c = conn.cursor()
+        if get_db_backend() == "postgresql":
+            c.execute(
+                f"""
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ({ph}, {ph}, CURRENT_TIMESTAMP)
+                ON CONFLICT (key) DO UPDATE
+                SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP
+                """,
+                (key, val),
+            )
+        else:
+            c.execute(
+                f"""
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ({ph}, {ph}, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE
+                SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+                """,
+                (key, val),
+            )
+
+
+def get_price_inr() -> int:
+    raw = get_setting("price_inr")
+    try:
+        val = int(float(raw))
+        return max(1, val)
+    except Exception:
+        return 200
+
+
+def _generate_unique_code_in_tx(c, ph: str, length: int = 10) -> str:
+    for _ in range(12):
+        code = "".join(secrets.choice(string.digits) for _ in range(length))
+        c.execute(f"SELECT 1 FROM codes WHERE code = {ph}", (code,))
+        if c.fetchone() is None:
+            c.execute(
+                f"INSERT INTO codes (code, is_active) VALUES ({ph}, 1)",
+                (code,),
+            )
+            return code
+    raise RuntimeError("Failed to generate a unique activation code.")
 
 
 def create_code(length: int = 10) -> str:
     init_db()
     with get_conn() as (conn, ph):
         c = conn.cursor()
+        return _generate_unique_code_in_tx(c, ph, length=length)
+
+
+def create_order(amount: int) -> dict:
+    init_db()
+    with get_conn() as (conn, ph):
+        c = conn.cursor()
         for _ in range(10):
-            code = "".join(secrets.choice(string.digits) for _ in range(length))
-            c.execute(f"SELECT 1 FROM codes WHERE code = {ph}", (code,))
+            order_id = "RP" + "".join(secrets.choice(string.digits) for _ in range(8))
+            c.execute(f"SELECT 1 FROM orders WHERE order_id = {ph}", (order_id,))
             if c.fetchone() is None:
                 c.execute(
-                    f"INSERT INTO codes (code, is_active) VALUES ({ph}, 1)",
-                    (code,),
+                    f"INSERT INTO orders (order_id, amount, status) VALUES ({ph}, {ph}, 'created')",
+                    (order_id, int(amount)),
                 )
-                return code
-    raise RuntimeError("Failed to generate a unique activation code.")
+                return {
+                    "order_id": order_id,
+                    "amount": int(amount),
+                    "status": "created",
+                }
+    raise RuntimeError("Failed to generate unique order ID.")
+
+
+def get_order(order_id: str) -> dict | None:
+    init_db()
+    with get_conn() as (conn, ph):
+        c = conn.cursor()
+        c.execute(
+            f"""
+            SELECT order_id, amount, status, utr, code, verified_via, last_checked_at, notified_pending
+            FROM orders WHERE order_id = {ph}
+            """,
+            (order_id,),
+        )
+        row = c.fetchone()
+        if not row:
+            return None
+        return {
+            "order_id": row[0],
+            "amount": row[1],
+            "status": row[2],
+            "utr": row[3],
+            "code": row[4],
+            "verified_via": row[5],
+            "last_checked_at": float(row[6] or 0),
+            "notified_pending": int(row[7] or 0),
+        }
+
+
+def attach_utr_to_order(order_id: str, utr: str) -> tuple[str, dict | None]:
+    """
+    Binds a 12-digit UTR to an order if that UTR has not already been used by another order.
+    Returns (result_status, order_dict):
+      - 'not_found'
+      - 'already_paid'
+      - 'utr_used_elsewhere'
+      - 'attached'
+    """
+    init_db()
+    with get_conn() as (conn, ph):
+        c = conn.cursor()
+        c.execute(
+            f"SELECT order_id, amount, status, utr, code, verified_via, notified_pending FROM orders WHERE order_id = {ph}",
+            (order_id,),
+        )
+        row = c.fetchone()
+        if not row:
+            return "not_found", None
+
+        if row[2] == "paid" and row[4]:
+            return "already_paid", {
+                "order_id": row[0],
+                "amount": row[1],
+                "status": row[2],
+                "utr": row[3],
+                "code": row[4],
+                "verified_via": row[5],
+                "notified_pending": int(row[6] or 0),
+            }
+
+        # Check if UTR belongs to another order
+        c.execute(
+            f"SELECT order_id, status FROM orders WHERE utr = {ph}",
+            (utr,),
+        )
+        existing = c.fetchone()
+        if existing and existing[0] != order_id:
+            return "utr_used_elsewhere", None
+
+        c.execute(
+            f"""
+            UPDATE orders
+            SET utr = {ph}, status = 'verifying', last_checked_at = {ph}
+            WHERE order_id = {ph} AND status != 'paid'
+            """,
+            (utr, time.time(), order_id),
+        )
+        return "attached", {
+            "order_id": row[0],
+            "amount": row[1],
+            "status": "verifying",
+            "utr": utr,
+            "code": row[4],
+            "verified_via": row[5],
+            "notified_pending": int(row[6] or 0),
+        }
+
+
+def mark_order_notified_pending(order_id: str) -> bool:
+    init_db()
+    with get_conn() as (conn, ph):
+        c = conn.cursor()
+        c.execute(
+            f"UPDATE orders SET notified_pending = 1 WHERE order_id = {ph} AND notified_pending = 0",
+            (order_id,),
+        )
+        return c.rowcount > 0
+
+
+def touch_order_checked(order_id: str) -> None:
+    init_db()
+    with get_conn() as (conn, ph):
+        c = conn.cursor()
+        c.execute(
+            f"UPDATE orders SET last_checked_at = {ph} WHERE order_id = {ph}",
+            (time.time(), order_id),
+        )
+
+
+def fulfill_order(order_id: str, verified_via: str = "BharatPe Auto-Verify") -> tuple[bool, dict | None]:
+    """
+    Atomically marks an order as 'paid' and mints a fresh 10-digit code if not already paid.
+    Returns (newly_fulfilled, order_dict).
+    """
+    init_db()
+    with get_conn() as (conn, ph):
+        c = conn.cursor()
+        c.execute(
+            f"SELECT order_id, amount, status, utr, code, verified_via FROM orders WHERE order_id = {ph}",
+            (order_id,),
+        )
+        row = c.fetchone()
+        if not row:
+            return False, None
+
+        if row[2] == "paid" and row[4]:
+            return False, {
+                "order_id": row[0],
+                "amount": row[1],
+                "status": "paid",
+                "utr": row[3],
+                "code": row[4],
+                "verified_via": row[5],
+            }
+
+        new_code = _generate_unique_code_in_tx(c, ph, length=10)
+        c.execute(
+            f"""
+            UPDATE orders
+            SET status = 'paid', code = {ph}, verified_via = {ph}
+            WHERE order_id = {ph} AND status != 'paid'
+            """,
+            (new_code, verified_via, order_id),
+        )
+        if c.rowcount == 1:
+            return True, {
+                "order_id": row[0],
+                "amount": row[1],
+                "status": "paid",
+                "utr": row[3],
+                "code": new_code,
+                "verified_via": verified_via,
+            }
+
+        # Concurrent fulfillment won; fetch resulting paid record
+        c.execute(
+            f"SELECT order_id, amount, status, utr, code, verified_via FROM orders WHERE order_id = {ph}",
+            (order_id,),
+        )
+        row2 = c.fetchone()
+        return False, {
+            "order_id": row2[0],
+            "amount": row2[1],
+            "status": row2[2],
+            "utr": row2[3],
+            "code": row2[4],
+            "verified_via": row2[5],
+        }
+
+
+def reject_order(order_id: str) -> dict | None:
+    init_db()
+    with get_conn() as (conn, ph):
+        c = conn.cursor()
+        c.execute(
+            f"SELECT order_id, amount, status, utr, code FROM orders WHERE order_id = {ph}",
+            (order_id,),
+        )
+        row = c.fetchone()
+        if not row:
+            return None
+        if row[2] == "paid":
+            return {
+                "order_id": row[0],
+                "amount": row[1],
+                "status": "paid",
+                "utr": row[3],
+                "code": row[4],
+            }
+        # Free the utr column on rejection so a mistyped UTR doesn't permanently block retry
+        c.execute(
+            f"UPDATE orders SET status = 'rejected', utr = NULL WHERE order_id = {ph}",
+            (order_id,),
+        )
+        return {
+            "order_id": row[0],
+            "amount": row[1],
+            "status": "rejected",
+            "utr": row[3],
+            "code": None,
+        }
+
+
+def list_recent_orders(limit: int = 15) -> list[tuple]:
+    init_db()
+    with get_conn() as (conn, ph):
+        c = conn.cursor()
+        c.execute(
+            f"SELECT order_id, amount, status, utr, code, verified_via FROM orders ORDER BY created_at DESC LIMIT {ph}",
+            (limit,),
+        )
+        return list(c.fetchall())
 
 
 def verify_and_bind_code(code: str, device_id: str) -> tuple[str, str | None]:
     """
     Verifies a 10-digit code and atomically binds it to device_id if unbound.
-    Returns (status, device_id) where status is one of:
-      - 'not_found'
-      - 'revoked'
-      - 'activated_new'
-      - 'activated_existing'
-      - 'bound_other'
     """
     init_db()
     with get_conn() as (conn, ph):
@@ -136,7 +477,6 @@ def verify_and_bind_code(code: str, device_id: str) -> tuple[str, str | None]:
             if c.rowcount == 1:
                 return "activated_new", device_id
 
-            # Another request updated concurrently; re-check state
             c.execute(
                 f"SELECT is_active, device_id FROM codes WHERE code = {ph}",
                 (code,),
