@@ -386,10 +386,20 @@ def handle_command(chat_id: int | str, command: str, args: list[str]) -> None:
             send_telegram_msg("No activation codes found.", chat_id=chat_id)
         else:
             lines = ["<b>📋 Recent Activation Codes:</b>\n"]
-            for r_code, r_active, r_device in rows:
+            for r_code, r_active, r_device, r_model, r_app_count in rows:
                 status = "✅ Active" if r_active == 1 else "🚫 Revoked"
-                dev = html.escape(r_device) if r_device else "Unbound"
-                lines.append(f"• <code>{html.escape(r_code)}</code> | {status} | Device: <code>{dev}</code>")
+                if r_device:
+                    dev = html.escape(r_device)
+                    extra = []
+                    if r_model:
+                        extra.append(html.escape(r_model.upper()))
+                    if r_app_count and int(r_app_count) > 1:
+                        extra.append(f"{int(r_app_count)} apps")
+                    suffix = f" ({', '.join(extra)})" if extra else ""
+                    dev_info = f"<code>{dev}</code>{suffix}"
+                else:
+                    dev_info = "<code>Unbound</code>"
+                lines.append(f"• <code>{html.escape(r_code)}</code> | {status} | Device: {dev_info}")
             send_telegram_msg("\n".join(lines), chat_id=chat_id)
 
 

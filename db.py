@@ -1,4 +1,6 @@
+import ipaddress
 import os
+import re
 import secrets
 import sqlite3
 import string
@@ -9,6 +11,78 @@ try:
     import psycopg2
 except ImportError:
     psycopg2 = None
+
+
+_initialized_db_key: tuple[str, str] | None = None
+_ANDROID_PAREN_RE = re.compile(r"\(([^)]*Android[^)]*)\)", re.IGNORECASE)
+_LOCALE_TOKEN_RE = re.compile(r"^[a-z]{2}(?:[-_][a-z]{2,4})?$", re.IGNORECASE)
+_BUILD_SUFFIX_RE = re.compile(
+    r"\s+(?:Build/|MIUI/|HUAWEI/|Honor/|OS\d+\.).*$",
+    re.IGNORECASE,
+)
+_IGNORED_MODELS = {"", "k", "wv", "u", "linux", "android", "mobile", "unknown"}
+
+
+def extract_android_hw_model(user_agent: str) -> str:
+    """
+    Extracts a normalized physical phone model identifier from Android User-Agent strings
+    across Dalvik/HttpURLConnection and Android System WebView (including Xiaomi MIUI/HyperOS,
+    Samsung, Realme/Oppo/OnePlus, Vivo/iQOO, Motorola, etc.).
+    Returns '' if no concrete hardware model is present (e.g. reduced 'K', curl, or OkHttp).
+    """
+    ua = (user_agent or "").strip()
+    if not ua:
+        return ""
+    m = _ANDROID_PAREN_RE.search(ua)
+    if not m:
+        return ""
+    tokens = [t.strip() for t in m.group(1).split(";") if t.strip()]
+    android_idx = -1
+    for idx, tok in enumerate(tokens):
+        if tok.lower().startswith("android"):
+            android_idx = idx
+            break
+    if android_idx == -1:
+        return ""
+
+    for tok in tokens[android_idx + 1:]:
+        low = tok.lower()
+        if low in ("wv", "u", "mobile") or _LOCALE_TOKEN_RE.match(tok):
+            continue
+        cleaned = _BUILD_SUFFIX_RE.sub("", tok).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+        if cleaned in _IGNORED_MODELS or len(cleaned) < 2:
+            return ""
+        return cleaned
+    return ""
+
+
+def is_android_app_user_agent(user_agent: str, app_pkg: str = "") -> bool:
+    if (app_pkg or "").strip():
+        return True
+    ua = (user_agent or "").lower()
+    if not ua:
+        return False
+    if ua.startswith("dalvik/") or ua.startswith("okhttp/") or ua.startswith("dart/"):
+        return True
+    if "android" in ua and ("; wv)" in ua or "; wv;" in ua or "version/4.0" in ua):
+        return True
+    return False
+
+
+def get_ip_prefix(ip_str: str) -> str:
+    raw = (ip_str or "").split(",")[0].strip()
+    if not raw:
+        return ""
+    try:
+        addr = ipaddress.ip_address(raw)
+        if isinstance(addr, ipaddress.IPv4Address):
+            net = ipaddress.IPv4Network(f"{addr}/24", strict=False)
+            return str(net.network_address) + "/24"
+        net6 = ipaddress.IPv6Network(f"{addr}/64", strict=False)
+        return str(net6.network_address) + "/64"
+    except ValueError:
+        return ""
 
 
 ENV_SETTING_DEFAULTS = {
@@ -67,18 +141,51 @@ def get_conn():
             conn.close()
 
 
-def init_db() -> None:
+def init_db(force: bool = False) -> None:
+    global _initialized_db_key
+    backend = get_db_backend()
+    target = get_database_url() if backend == "postgresql" else os.path.abspath(get_sqlite_path())
+    current_key = (backend, target)
+    if not force and _initialized_db_key == current_key:
+        return
+
     with get_conn() as (conn, _):
         c = conn.cursor()
-        if get_db_backend() == "postgresql":
+        if backend == "postgresql":
             c.execute(
                 """
                 CREATE TABLE IF NOT EXISTS codes (
                     code VARCHAR(32) PRIMARY KEY,
                     is_active INTEGER NOT NULL DEFAULT 1,
                     device_id TEXT,
+                    hw_model TEXT,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
+                """
+            )
+            c.execute("ALTER TABLE codes ADD COLUMN IF NOT EXISTS hw_model TEXT")
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS code_devices (
+                    code VARCHAR(32) NOT NULL,
+                    device_id TEXT NOT NULL,
+                    raw_device_id TEXT,
+                    app_pkg TEXT NOT NULL DEFAULT '',
+                    hw_model TEXT NOT NULL DEFAULT '',
+                    ip_prefix TEXT NOT NULL DEFAULT '',
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    bound_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (code, device_id)
+                )
+                """
+            )
+            c.execute(
+                """
+                INSERT INTO code_devices (code, device_id, raw_device_id, app_pkg, hw_model, ip_prefix, user_agent)
+                SELECT code, LOWER(TRIM(device_id)), TRIM(device_id), '', COALESCE(hw_model, ''), '', ''
+                FROM codes
+                WHERE device_id IS NOT NULL AND TRIM(device_id) != ''
+                ON CONFLICT (code, device_id) DO NOTHING
                 """
             )
             c.execute(
@@ -112,8 +219,36 @@ def init_db() -> None:
                     code TEXT PRIMARY KEY,
                     is_active INTEGER NOT NULL DEFAULT 1,
                     device_id TEXT,
+                    hw_model TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
+                """
+            )
+            c.execute("PRAGMA table_info(codes)")
+            existing_cols = {row[1] for row in c.fetchall()}
+            if "hw_model" not in existing_cols:
+                c.execute("ALTER TABLE codes ADD COLUMN hw_model TEXT")
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS code_devices (
+                    code TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    raw_device_id TEXT,
+                    app_pkg TEXT NOT NULL DEFAULT '',
+                    hw_model TEXT NOT NULL DEFAULT '',
+                    ip_prefix TEXT NOT NULL DEFAULT '',
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    bound_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (code, device_id)
+                )
+                """
+            )
+            c.execute(
+                """
+                INSERT OR IGNORE INTO code_devices (code, device_id, raw_device_id, app_pkg, hw_model, ip_prefix, user_agent)
+                SELECT code, LOWER(TRIM(device_id)), TRIM(device_id), '', COALESCE(hw_model, ''), '', ''
+                FROM codes
+                WHERE device_id IS NOT NULL AND TRIM(device_id) != ''
                 """
             )
             c.execute(
@@ -140,6 +275,7 @@ def init_db() -> None:
                 )
                 """
             )
+    _initialized_db_key = current_key
 
 
 def get_setting(key: str) -> str:
@@ -446,52 +582,218 @@ def list_recent_orders(limit: int = 15) -> list[tuple]:
         return list(c.fetchall())
 
 
-def verify_and_bind_code(code: str, device_id: str) -> tuple[str, str | None]:
+def _insert_code_device(
+    c,
+    ph: str,
+    code: str,
+    norm_dev: str,
+    raw_dev: str,
+    norm_pkg: str,
+    norm_model: str,
+    ip_prefix: str,
+    ua_short: str,
+) -> None:
+    if get_db_backend() == "postgresql":
+        c.execute(
+            f"""
+            INSERT INTO code_devices (code, device_id, raw_device_id, app_pkg, hw_model, ip_prefix, user_agent)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            ON CONFLICT (code, device_id) DO UPDATE
+            SET hw_model = CASE WHEN code_devices.hw_model = '' THEN EXCLUDED.hw_model ELSE code_devices.hw_model END,
+                app_pkg = CASE WHEN code_devices.app_pkg = '' THEN EXCLUDED.app_pkg ELSE code_devices.app_pkg END,
+                ip_prefix = CASE WHEN code_devices.ip_prefix = '' THEN EXCLUDED.ip_prefix ELSE code_devices.ip_prefix END
+            """,
+            (code, norm_dev, raw_dev, norm_pkg, norm_model, ip_prefix, ua_short),
+        )
+    else:
+        c.execute(
+            f"""
+            INSERT INTO code_devices (code, device_id, raw_device_id, app_pkg, hw_model, ip_prefix, user_agent)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            ON CONFLICT(code, device_id) DO UPDATE
+            SET hw_model = CASE WHEN code_devices.hw_model = '' THEN excluded.hw_model ELSE code_devices.hw_model END,
+                app_pkg = CASE WHEN code_devices.app_pkg = '' THEN excluded.app_pkg ELSE code_devices.app_pkg END,
+                ip_prefix = CASE WHEN code_devices.ip_prefix = '' THEN excluded.ip_prefix ELSE code_devices.ip_prefix END
+            """,
+            (code, norm_dev, raw_dev, norm_pkg, norm_model, ip_prefix, ua_short),
+        )
+
+
+def verify_and_bind_code(
+    code: str,
+    device_id: str,
+    user_agent: str = "",
+    app_pkg: str = "",
+    client_ip: str = "",
+    device_model_hint: str = "",
+) -> tuple[str, dict]:
     """
-    Verifies a 10-digit code and atomically binds it to device_id if unbound.
+    Verifies a 10-digit code and allows multi-app activation across all suite apps
+    on the SAME physical Android phone (where Android 8.0+ scopes ANDROID_ID per APK
+    signing certificate), while rejecting any different physical phone with 'bound_other'.
+
+    Returns (status, details_dict):
+      status in {'not_found', 'revoked', 'bound_other', 'activated_new',
+                 'activated_existing', 'activated_same_phone_app'}
     """
     init_db()
+    raw_dev = (str(device_id or "").strip() or "UNKNOWN_DEVICE")
+    norm_dev = raw_dev.lower()
+    norm_pkg = (app_pkg or "").strip().lower()
+    norm_model = (device_model_hint or "").strip().lower() or extract_android_hw_model(user_agent)
+    ip_prefix = get_ip_prefix(client_ip)
+    ua_short = (user_agent or "").strip()[:255]
+    try:
+        max_apps = max(2, int(os.environ.get("MAX_APPS_PER_CODE", "8")))
+    except ValueError:
+        max_apps = 8
+
+    backend = get_db_backend()
+    lock_clause = " FOR UPDATE" if backend == "postgresql" else ""
+
     with get_conn() as (conn, ph):
         c = conn.cursor()
         c.execute(
-            f"SELECT is_active, device_id FROM codes WHERE code = {ph}",
+            f"SELECT is_active, device_id, COALESCE(hw_model, '') FROM codes WHERE code = {ph}{lock_clause}",
             (code,),
         )
         row = c.fetchone()
         if not row:
-            return "not_found", None
+            return "not_found", {}
 
-        is_active, registered_device = row
+        is_active, registered_device, code_hw_model = row
+        reg_raw = (registered_device or "").strip()
+        reg_norm = reg_raw.lower()
+        bound_model = (code_hw_model or "").strip().lower()
+
         if not is_active:
-            return "revoked", registered_device
+            return "revoked", {"device_id": reg_raw}
 
-        if registered_device is None or registered_device == "":
+        c.execute(
+            f"SELECT device_id, app_pkg, hw_model, ip_prefix FROM code_devices WHERE code = {ph}",
+            (code,),
+        )
+        bound_rows = list(c.fetchall())
+        bound_devs = {r[0].strip().lower(): r for r in bound_rows if r[0]}
+        if reg_norm and reg_norm not in bound_devs:
+            bound_devs[reg_norm] = (reg_norm, "", bound_model, "")
+
+        if not bound_model:
+            for r in bound_devs.values():
+                if r[2]:
+                    bound_model = r[2].strip().lower()
+                    break
+
+        # 1. Brand-new unbound code -> bind primary device & hardware model
+        if not reg_norm and not bound_devs:
             c.execute(
                 f"""
                 UPDATE codes
-                SET device_id = {ph}
+                SET device_id = {ph}, hw_model = {ph}
                 WHERE code = {ph} AND (device_id IS NULL OR device_id = '') AND is_active = 1
                 """,
-                (device_id, code),
+                (raw_dev, norm_model, code),
             )
             if c.rowcount == 1:
-                return "activated_new", device_id
-
+                _insert_code_device(
+                    c, ph, code, norm_dev, raw_dev, norm_pkg, norm_model, ip_prefix, ua_short
+                )
+                return "activated_new", {
+                    "device_id": raw_dev,
+                    "hw_model": norm_model,
+                    "app_count": 1,
+                }
+            # Concurrent first-activation race fallback: reload state
             c.execute(
-                f"SELECT is_active, device_id FROM codes WHERE code = {ph}",
+                f"SELECT is_active, device_id, COALESCE(hw_model, '') FROM codes WHERE code = {ph}",
                 (code,),
             )
             row2 = c.fetchone()
             if not row2 or not row2[0]:
-                return "revoked", None
-            if row2[1] == device_id:
-                return "activated_existing", device_id
-            return "bound_other", row2[1]
+                return "revoked", {}
+            reg_raw = (row2[1] or "").strip()
+            reg_norm = reg_raw.lower()
+            bound_model = (row2[2] or "").strip().lower()
+            bound_devs[reg_norm] = (reg_norm, "", bound_model, "")
 
-        if registered_device != device_id:
-            return "bound_other", registered_device
+        # 2. Exact device_id match (same app on same phone re-verifying)
+        if norm_dev == reg_norm or norm_dev in bound_devs:
+            if not bound_model and norm_model:
+                c.execute(
+                    f"UPDATE codes SET hw_model = {ph} WHERE code = {ph}",
+                    (norm_model, code),
+                )
+                bound_model = norm_model
+            _insert_code_device(
+                c,
+                ph,
+                code,
+                norm_dev,
+                raw_dev,
+                norm_pkg,
+                norm_model or bound_model,
+                ip_prefix,
+                ua_short,
+            )
+            return "activated_existing", {
+                "device_id": raw_dev,
+                "hw_model": norm_model or bound_model,
+                "app_count": len(bound_devs),
+            }
 
-        return "activated_existing", device_id
+        # 3. Different per-signing-key ANDROID_ID -> check if it's another app on the SAME physical phone
+        if norm_dev == "unknown_device" or reg_norm == "unknown_device":
+            return "bound_other", {"device_id": reg_raw}
+
+        if len(bound_devs) >= max_apps:
+            return "bound_other", {"device_id": reg_raw}
+
+        # Same Android package cannot produce two different ANDROID_IDs on the same physical phone
+        if norm_pkg:
+            for existing_dev, existing_row in bound_devs.items():
+                existing_pkg = (existing_row[1] or "").strip().lower()
+                if existing_pkg and existing_pkg == norm_pkg and existing_dev != norm_dev:
+                    return "bound_other", {"device_id": reg_raw}
+
+        same_physical_phone = False
+        if bound_model and norm_model:
+            # Both existing activation and new app expose physical phone model -> must match!
+            same_physical_phone = (norm_model == bound_model)
+        elif not bound_model and norm_model and len(bound_devs) == 1:
+            # Legacy pre-migration single-app activation without stored hw_model -> adopt phone model once
+            same_physical_phone = True
+        elif is_android_app_user_agent(user_agent, norm_pkg) and ip_prefix:
+            # Fallback for reduced-UA WebView / OkHttp without model in UA: require matching IP subnet
+            known_ips = {(r[3] or "").strip() for r in bound_devs.values() if (r[3] or "").strip()}
+            if ip_prefix in known_ips:
+                same_physical_phone = True
+
+        if not same_physical_phone:
+            return "bound_other", {"device_id": reg_raw}
+
+        effective_model = bound_model or norm_model
+        if not bound_model and effective_model:
+            c.execute(
+                f"UPDATE codes SET hw_model = {ph} WHERE code = {ph}",
+                (effective_model, code),
+            )
+
+        _insert_code_device(
+            c,
+            ph,
+            code,
+            norm_dev,
+            raw_dev,
+            norm_pkg,
+            effective_model,
+            ip_prefix,
+            ua_short,
+        )
+        return "activated_same_phone_app", {
+            "device_id": raw_dev,
+            "hw_model": effective_model,
+            "app_count": len(bound_devs) + 1,
+        }
 
 
 def revoke_code_db(code: str) -> bool:
@@ -510,18 +812,32 @@ def reset_code_device_db(code: str) -> bool:
     with get_conn() as (conn, ph):
         c = conn.cursor()
         c.execute(
-            f"UPDATE codes SET device_id = NULL, is_active = 1 WHERE code = {ph}",
+            f"DELETE FROM code_devices WHERE code = {ph}",
+            (code,),
+        )
+        c.execute(
+            f"UPDATE codes SET device_id = NULL, hw_model = NULL, is_active = 1 WHERE code = {ph}",
             (code,),
         )
         return c.rowcount > 0
 
 
-def list_recent_codes(limit: int = 20) -> list[tuple[str, int, str | None]]:
+def list_recent_codes(limit: int = 20) -> list[tuple[str, int, str | None, str, int]]:
     init_db()
     with get_conn() as (conn, ph):
         c = conn.cursor()
         c.execute(
-            f"SELECT code, is_active, device_id FROM codes ORDER BY created_at DESC LIMIT {ph}",
+            f"""
+            SELECT
+                codes.code,
+                codes.is_active,
+                codes.device_id,
+                COALESCE(codes.hw_model, ''),
+                (SELECT COUNT(*) FROM code_devices cd WHERE cd.code = codes.code)
+            FROM codes
+            ORDER BY codes.created_at DESC
+            LIMIT {ph}
+            """,
             (limit,),
         )
         return list(c.fetchall())

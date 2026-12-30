@@ -133,7 +133,7 @@ def bootstrap_once():
 @app.after_request
 def add_cors_headers(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-API-Key"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-API-Key, X-Requested-With"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     return response
 
@@ -149,6 +149,7 @@ def health_check():
             "telegram_configured": bool(get_bot_token() and get_admin_chat_id()),
             "bharatpe_configured": is_bharatpe_configured(),
             "price_inr": get_price_inr(),
+            "multi_app_same_phone": True,
         }
     )
 
@@ -387,7 +388,28 @@ def verify_code():
     if not code or len(code) != 10 or not code.isdigit():
         return jsonify({"valid": False, "message": "Invalid 10-digit code format."}), 400
 
-    status, _ = verify_and_bind_code(code, device_id)
+    user_agent = request.headers.get("User-Agent", "")
+    app_pkg = (
+        data.get("app_id")
+        or request.args.get("app_id")
+        or request.headers.get("X-Requested-With")
+        or ""
+    )
+    device_model_hint = (
+        data.get("device_model")
+        or request.args.get("device_model")
+        or ""
+    )
+    client_ip = request.headers.get("X-Forwarded-For") or request.remote_addr or ""
+
+    status, info = verify_and_bind_code(
+        code,
+        device_id,
+        user_agent=user_agent,
+        app_pkg=str(app_pkg),
+        client_ip=str(client_ip),
+        device_model_hint=str(device_model_hint),
+    )
 
     if status == "not_found":
         return jsonify({"valid": False, "message": "Code not found."}), 404
@@ -398,10 +420,24 @@ def verify_code():
     if status == "bound_other":
         return jsonify({"valid": False, "message": "Code is bound to another device."}), 403
 
+    hw_model = info.get("hw_model") or ""
+    model_line = f"\n<b>Phone Model:</b> <code>{html.escape(hw_model.upper())}</code>" if hw_model else ""
+
     if status == "activated_new":
         msg = (
             f"<b>🎉 New Device Activated!</b>\n"
-            f"<b>Device ID:</b> <code>{html.escape(device_id)}</code>\n"
+            f"<b>Device ID:</b> <code>{html.escape(device_id)}</code>"
+            f"{model_line}\n"
+            f"<b>Code:</b> <code>{html.escape(code)}</code>"
+        )
+        send_telegram_msg(msg)
+    elif status == "activated_same_phone_app":
+        app_count = info.get("app_count", 2)
+        msg = (
+            f"<b>📲 Additional App Activated (Same Phone)!</b>\n"
+            f"<b>App Device ID:</b> <code>{html.escape(device_id)}</code>"
+            f"{model_line}\n"
+            f"<b>Apps on Phone:</b> {app_count}\n"
             f"<b>Code:</b> <code>{html.escape(code)}</code>"
         )
         send_telegram_msg(msg)
