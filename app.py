@@ -150,6 +150,7 @@ def health_check():
             "bharatpe_configured": is_bharatpe_configured(),
             "price_inr": get_price_inr(),
             "multi_app_same_phone": True,
+            "clear_data_rebind": True,
         }
     )
 
@@ -418,6 +419,10 @@ def verify_code():
         return jsonify({"valid": False, "message": "Code has been revoked/used."}), 403
 
     if status == "bound_other":
+        print(
+            f"[verify] bound_other: code={code[:4]}*** dev={device_id} pkg={app_pkg} ua={user_agent[:140]}",
+            flush=True,
+        )
         return jsonify({"valid": False, "message": "Code is bound to another device."}), 403
 
     hw_model = info.get("hw_model") or ""
@@ -433,8 +438,9 @@ def verify_code():
         send_telegram_msg(msg)
     elif status == "activated_same_phone_app":
         app_count = info.get("app_count", 2)
+        rebind_tag = " (Re-activated after Update / Clear Data)" if info.get("replaced_clear_data") else ""
         msg = (
-            f"<b>📲 Additional App Activated (Same Phone)!</b>\n"
+            f"<b>📲 Additional App Activated (Same Phone){rebind_tag}!</b>\n"
             f"<b>App Device ID:</b> <code>{html.escape(device_id)}</code>"
             f"{model_line}\n"
             f"<b>Apps on Phone:</b> {app_count}\n"

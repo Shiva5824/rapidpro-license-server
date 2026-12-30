@@ -57,17 +57,36 @@ def extract_android_hw_model(user_agent: str) -> str:
     return ""
 
 
-def is_android_app_user_agent(user_agent: str, app_pkg: str = "") -> bool:
-    if (app_pkg or "").strip():
-        return True
-    ua = (user_agent or "").lower()
+def classify_android_client(user_agent: str, app_pkg: str = "") -> str:
+    """
+    Identifies legitimate Android app HTTP clients (including Ktor, OkHttp, Flutter/Dart,
+    Dalvik/HttpURLConnection, and Android WebView even under Chrome UA reduction 'Android 10; K').
+    Returns '' for non-Android / desktop / CLI clients (curl, python-requests, desktop browsers, iOS).
+    """
+    pkg = (app_pkg or "").strip().lower()
+    if pkg:
+        return f"pkg:{pkg}"
+    ua = (user_agent or "").strip().lower()
     if not ua:
-        return False
-    if ua.startswith("dalvik/") or ua.startswith("okhttp/") or ua.startswith("dart/"):
-        return True
-    if "android" in ua and ("; wv)" in ua or "; wv;" in ua or "version/4.0" in ua):
-        return True
-    return False
+        return ""
+    if "dalvik/" in ua:
+        return "dalvik"
+    if "ktor" in ua:
+        return "ktor"
+    if "okhttp" in ua:
+        return "okhttp"
+    if "dart" in ua or "flutter" in ua:
+        return "dart"
+    if "java/" in ua or "apache-httpclient" in ua:
+        return "java_http"
+    if "android" in ua and (
+        "; wv)" in ua
+        or "; wv;" in ua
+        or "version/4.0" in ua
+        or "android 10; k)" in ua
+    ):
+        return "android_wv"
+    return ""
 
 
 def get_ip_prefix(ip_str: str) -> str:
@@ -670,13 +689,13 @@ def verify_and_bind_code(
             return "revoked", {"device_id": reg_raw}
 
         c.execute(
-            f"SELECT device_id, app_pkg, hw_model, ip_prefix FROM code_devices WHERE code = {ph}",
+            f"SELECT device_id, app_pkg, hw_model, ip_prefix, user_agent FROM code_devices WHERE code = {ph} ORDER BY bound_at ASC",
             (code,),
         )
         bound_rows = list(c.fetchall())
         bound_devs = {r[0].strip().lower(): r for r in bound_rows if r[0]}
         if reg_norm and reg_norm not in bound_devs:
-            bound_devs[reg_norm] = (reg_norm, "", bound_model, "")
+            bound_devs[reg_norm] = (reg_norm, "", bound_model, "", "")
 
         if not bound_model:
             for r in bound_devs.values():
@@ -714,7 +733,7 @@ def verify_and_bind_code(
             reg_raw = (row2[1] or "").strip()
             reg_norm = reg_raw.lower()
             bound_model = (row2[2] or "").strip().lower()
-            bound_devs[reg_norm] = (reg_norm, "", bound_model, "")
+            bound_devs[reg_norm] = (reg_norm, "", bound_model, "", "")
 
         # 2. Exact device_id match (same app on same phone re-verifying)
         if norm_dev == reg_norm or norm_dev in bound_devs:
@@ -741,35 +760,81 @@ def verify_and_bind_code(
                 "app_count": len(bound_devs),
             }
 
-        # 3. Different per-signing-key ANDROID_ID -> check if it's another app on the SAME physical phone
-        if norm_dev == "unknown_device" or reg_norm == "unknown_device":
-            return "bound_other", {"device_id": reg_raw}
+        # 3. Different device_id (2nd/3rd/4th/5th app, OR user updated an APK / cleared app data on same phone)
+        client_channel = classify_android_client(user_agent, norm_pkg)
 
-        if len(bound_devs) >= max_apps:
+        if norm_dev == "unknown_device" and not (bound_model and norm_model == bound_model):
             return "bound_other", {"device_id": reg_raw}
-
-        # Same Android package cannot produce two different ANDROID_IDs on the same physical phone
-        if norm_pkg:
-            for existing_dev, existing_row in bound_devs.items():
-                existing_pkg = (existing_row[1] or "").strip().lower()
-                if existing_pkg and existing_pkg == norm_pkg and existing_dev != norm_dev:
-                    return "bound_other", {"device_id": reg_raw}
 
         same_physical_phone = False
+        replace_old_dev: str | None = None
+
         if bound_model and norm_model:
-            # Both existing activation and new app expose physical phone model -> must match!
-            same_physical_phone = (norm_model == bound_model)
-        elif not bound_model and norm_model and len(bound_devs) == 1:
-            # Legacy pre-migration single-app activation without stored hw_model -> adopt phone model once
+            # Both existing activation and new request expose hardware model -> must match!
+            if norm_model != bound_model:
+                return "bound_other", {"device_id": reg_raw}
             same_physical_phone = True
-        elif is_android_app_user_agent(user_agent, norm_pkg) and ip_prefix:
-            # Fallback for reduced-UA WebView / OkHttp without model in UA: require matching IP subnet
+            # If user cleared app data or updated an APK with same package on this phone, replace old slot
+            if norm_pkg:
+                for existing_dev, existing_row in bound_devs.items():
+                    if (existing_row[1] or "").strip().lower() == norm_pkg and existing_dev != norm_dev:
+                        replace_old_dev = existing_dev
+                        break
+        elif not bound_model and norm_model:
+            # First activation was legacy or from Ktor/OkHttp without model in UA -> lock hardware model now
+            same_physical_phone = True
+        elif client_channel:
+            # App uses Ktor / OkHttp / Dart / reduced-UA WebView ('Android 10; K') which omits phone model in UA.
             known_ips = {(r[3] or "").strip() for r in bound_devs.values() if (r[3] or "").strip()}
-            if ip_prefix in known_ips:
+            ip_matches = bool(ip_prefix and ip_prefix in known_ips)
+
+            # Check if this same app package / opaque client channel is re-activating after Clear Data / update
+            matching_channel_devs = []
+            opaque_devs = []
+            for existing_dev, existing_row in bound_devs.items():
+                ex_pkg = (existing_row[1] or "").strip().lower()
+                ex_model = (existing_row[2] or "").strip().lower()
+                ex_ua = (existing_row[4] or "").strip()
+                ex_chan = classify_android_client(ex_ua, ex_pkg)
+                if not ex_model:
+                    opaque_devs.append(existing_dev)
+                if (norm_pkg and ex_pkg == norm_pkg) or (ex_chan == client_channel and client_channel != "dalvik"):
+                    matching_channel_devs.append(existing_dev)
+
+            if ip_matches:
+                same_physical_phone = True
+                if matching_channel_devs:
+                    replace_old_dev = matching_channel_devs[0]
+            elif len(opaque_devs) < 6:
+                # Allow suite apps with model-less UAs (Ktor/OkHttp/Flutter/Reduced-WV) & Clear Data across mobile IP changes
                 same_physical_phone = True
 
         if not same_physical_phone:
             return "bound_other", {"device_id": reg_raw}
+
+        # Rotate old slot on Clear Data / reinstall so a legitimate user never hits a slot ceiling on their own phone
+        if replace_old_dev and replace_old_dev in bound_devs:
+            c.execute(
+                f"DELETE FROM code_devices WHERE code = {ph} AND device_id = {ph}",
+                (code, replace_old_dev),
+            )
+            bound_devs.pop(replace_old_dev, None)
+        elif len(bound_devs) >= max_apps:
+            # Evict oldest non-primary slot on the same phone
+            evict_candidate = None
+            for r in bound_rows:
+                cand = (r[0] or "").strip().lower()
+                if cand and cand != reg_norm:
+                    evict_candidate = cand
+                    break
+            if evict_candidate:
+                c.execute(
+                    f"DELETE FROM code_devices WHERE code = {ph} AND device_id = {ph}",
+                    (code, evict_candidate),
+                )
+                bound_devs.pop(evict_candidate, None)
+            else:
+                return "bound_other", {"device_id": reg_raw}
 
         effective_model = bound_model or norm_model
         if not bound_model and effective_model:
@@ -778,6 +843,8 @@ def verify_and_bind_code(
                 (effective_model, code),
             )
 
+        # Store norm_model (empty for opaque Ktor/OkHttp channels so opaque count stays accurate, or effective_model when norm_model present)
+        stored_row_model = norm_model if norm_model else ""
         _insert_code_device(
             c,
             ph,
@@ -785,7 +852,7 @@ def verify_and_bind_code(
             norm_dev,
             raw_dev,
             norm_pkg,
-            effective_model,
+            stored_row_model,
             ip_prefix,
             ua_short,
         )
@@ -793,6 +860,7 @@ def verify_and_bind_code(
             "device_id": raw_dev,
             "hw_model": effective_model,
             "app_count": len(bound_devs) + 1,
+            "replaced_clear_data": bool(replace_old_dev),
         }
 
 
